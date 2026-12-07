@@ -13,5 +13,5 @@ type tripRepository interface {
 }
 
 type positionRepository interface {
-	ListByTrip(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error)
+	ListByTrip(ctx context.Context, tripID uuid.UUID, filter model.PositionFilter) ([]model.TripPosition, error)
 }

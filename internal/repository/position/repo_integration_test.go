@@ -9,6 +9,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -28,9 +29,11 @@ type fixedClock struct{ now time.Time }
 
 func (c fixedClock) Now() time.Time { return c.now }
 
-type positionEvents struct{}
+type positionEvents struct{ saved int }
 
-func (positionEvents) PositionSaved(context.Context, uuid.UUID) {}
+func (e *positionEvents) PositionSaved(context.Context, uuid.UUID) {
+	e.saved++
+}
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
@@ -40,7 +43,11 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	require.NoError(t, err)
+	// The rollback scenario uses a temporary table on this pool's only connection.
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	require.NoError(t, err)
 	require.NoError(t, pool.Ping(ctx))
 	t.Cleanup(pool.Close)
@@ -73,7 +80,7 @@ func TestPositionRouteAndLateArrival(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	trips := triprepo.NewTripRepository(pool, queryTimeout)
 	positions := positionrepo.New(pool, queryTimeout)
-	create := createuc.New(positions, transaction.NewTxManager(pool, queryTimeout), fixedClock{now}, positionEvents{})
+	create := createuc.New(positions, transaction.NewTxManager(pool, queryTimeout), fixedClock{now}, &positionEvents{})
 	list := listuc.New(trips, positions)
 
 	newer, err := create.Execute(ctx, createuc.Input{TripID: initial.ID, Coordinates: vobject.Coordinates{Latitude: 59.93, Longitude: 30.33}, RecordedAt: now.Add(-10 * time.Minute)})
@@ -92,6 +99,17 @@ func TestPositionRouteAndLateArrival(t *testing.T) {
 	require.Len(t, route, 3)
 	require.Equal(t, []int64{older.ID, sameTime.ID, newer.ID}, []int64{route[0].ID, route[1].ID, route[2].ID})
 
+	filter := model.PositionFilter{From: &older.RecordedAt, To: &older.RecordedAt, Limit: 1}
+	page, err := list.ExecuteFiltered(ctx, initial.ID, filter)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, older.ID, page[0].ID)
+
+	zero := time.Time{}
+	page, err = list.ExecuteFiltered(ctx, initial.ID, model.PositionFilter{To: &zero})
+	require.NoError(t, err)
+	require.Empty(t, page)
+
 	_, err = trips.Finish(ctx, initial.ID, now)
 	require.NoError(t, err)
 	_, err = create.Execute(ctx, createuc.Input{TripID: initial.ID, Coordinates: vobject.Coordinates{Latitude: 1, Longitude: 2}, RecordedAt: now})
@@ -106,17 +124,22 @@ func TestPositionInsertFailureRollsBackTripTimestamp(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	positions := positionrepo.New(pool, queryTimeout)
-	tx := transaction.NewTxManager(pool, queryTimeout)
-	err := tx.Do(ctx, func(txCtx context.Context) error {
-		if err := positions.TouchActiveTrip(txCtx, initial.ID, now, now); err != nil {
-			return err
-		}
-		_, err := positions.Create(txCtx, model.TripPosition{
-			TripID: initial.ID, Coordinates: vobject.Coordinates{Latitude: 99, Longitude: 30}, RecordedAt: now,
-		})
-		return err
+	// Force a database-side error on insert without modifying the shared schema.
+	_, err := pool.Exec(ctx, `CREATE TEMP TABLE trip_positions (LIKE public.trip_positions INCLUDING ALL)`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `ALTER TABLE pg_temp.trip_positions ADD CONSTRAINT test_reject_position CHECK (false)`)
+	require.NoError(t, err)
+
+	events := &positionEvents{}
+	create := createuc.New(positions, transaction.NewTxManager(pool, queryTimeout), fixedClock{now}, events)
+	_, err = create.Execute(ctx, createuc.Input{
+		TripID: initial.ID, Coordinates: vobject.Coordinates{Latitude: 59.93, Longitude: 30.33}, RecordedAt: now,
 	})
-	require.Error(t, err)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "23514", pgErr.Code)
+	require.Equal(t, "test_reject_position", pgErr.ConstraintName)
+	require.Zero(t, events.saved)
 
 	var lastPositionAt *time.Time
 	require.NoError(t, pool.QueryRow(ctx, `SELECT last_position_at FROM trips WHERE id = $1`, initial.ID).Scan(&lastPositionAt))

@@ -2,13 +2,10 @@ syntax = "proto3";
 
 package tripgo.trip.v1;
 
-option go_package = "github.com/example/tripgo/gen/trip/v1;tripv1";
+option go_package = "github.com/sashabeketov/avito-go-labworks/internal/generated/trip/v1;tripv1";
 
 import "google/protobuf/timestamp.proto";
 
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
 service TripService {
   rpc CreateTrip(CreateTripRequest) returns (Trip);
   rpc GetTrip(GetTripRequest) returns (Trip);
@@ -56,7 +53,7 @@ message CreateTripRequest {
   string driver_id = 2;
   Coordinates start_point = 3;
   Coordinates end_point = 4;
-  int64 price = 5;
+  optional int64 price = 5;
 }
 
 message GetTripRequest {

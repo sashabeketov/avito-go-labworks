@@ -13,3 +13,9 @@ type TripPosition struct {
 	Coordinates vobject.Coordinates
 	RecordedAt  time.Time
 }
+
+type PositionFilter struct {
+	From  *time.Time
+	To    *time.Time
+	Limit int32
+}
