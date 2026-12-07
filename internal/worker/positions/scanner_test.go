@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,9 +37,10 @@ func TestScannerQueuesInOrderAndRecordsDuplicateAndDropped(t *testing.T) {
 		older := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
 		newer := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
 		overflow := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
+		anotherOverflow := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
 		const staleAfter = time.Minute
 		gomock.InOrder(
-			source.EXPECT().ListStale(gomock.Any(), staleAfter).Return([]model.StaleTrip{older, newer, overflow}, nil),
+			source.EXPECT().ListStale(gomock.Any(), staleAfter).Return([]model.StaleTrip{older, newer, overflow, anotherOverflow}, nil),
 			source.EXPECT().ListStale(gomock.Any(), staleAfter).Return([]model.StaleTrip{older, newer, overflow}, nil),
 			source.EXPECT().ListStale(gomock.Any(), staleAfter).Return([]model.StaleTrip{older}, nil),
 		)
@@ -98,9 +100,10 @@ func TestScannerQueuesInOrderAndRecordsDuplicateAndDropped(t *testing.T) {
 			require.True(t, ok)
 			totals[result.AsString()] = point.Value
 		}
-		require.Equal(t, map[string]int64{string(queued): 4, string(duplicate): 2, string(dropped): 1}, totals)
+		require.Equal(t, map[string]int64{string(queued): 4, string(duplicate): 2, string(dropped): 2}, totals)
 		require.Contains(t, logs.String(), `"level":"WARN"`)
-		require.Contains(t, logs.String(), overflow.TripID.String())
+		require.Contains(t, logs.String(), `"dropped_count":2`)
+		require.Equal(t, 1, strings.Count(logs.String(), "position request queue is full"))
 
 		cancel()
 		synctest.Wait()

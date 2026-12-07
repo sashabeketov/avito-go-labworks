@@ -108,3 +108,26 @@ func TestCreateValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateCommandDoesNotCreateTripOrEmitEvent(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := t.Context()
+	id := uuid.New()
+	tx := NewMocktxManager(ctrl)
+	clock := NewMockclock(ctrl)
+	ids := NewMockidGenerator(ctrl)
+	clock.EXPECT().Now().Return(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	ids.EXPECT().New().Return(id)
+	tx.EXPECT().Do(ctx, gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	useCase := create.New(
+		NewMocktripRepository(ctrl), NewMockhistoryRepository(ctrl), tx, clock, ids, NewMocktripEvents(ctrl),
+	)
+	duplicate, err := useCase.ExecuteCommand(ctx, validInput(), func(_ context.Context, tripID uuid.UUID) (bool, error) {
+		require.Equal(t, id, tripID)
+		return false, nil
+	})
+	require.NoError(t, err)
+	require.True(t, duplicate)
+}

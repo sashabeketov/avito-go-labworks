@@ -31,6 +31,7 @@ func TestPoolDrainsWithFixedWorkersAndSkipsCancelledJob(t *testing.T) {
 		attempts := make(chan model.StaleTrip, len(trips))
 		release := make(chan struct{})
 		for i, trip := range trips[:4] {
+			source.EXPECT().IsStale(gomock.Any(), trip.TripID, time.Minute).Return(true, nil)
 			push.EXPECT().RequestPosition(gomock.Any(), trip).DoAndReturn(func(ctx context.Context, trip model.StaleTrip) error {
 				attempts <- trip
 				select {
@@ -77,6 +78,7 @@ func TestPoolCancelsRunningRequestAtShutdownDeadline(t *testing.T) {
 		pool := newTestPool(t, source, push, 1)
 		trips := testTrips(2)
 		source.EXPECT().ListStale(gomock.Any(), time.Minute).Return(trips, nil)
+		source.EXPECT().IsStale(gomock.Any(), trips[0].TripID, time.Minute).Return(true, nil)
 		push.EXPECT().RequestPosition(gomock.Any(), trips[0]).DoAndReturn(func(ctx context.Context, _ model.StaleTrip) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -109,6 +111,74 @@ func TestCancelledJobCannotClaimRequeuedTrip(t *testing.T) {
 	require.Equal(t, duplicate, q.tryEnqueue(job{trip: trip}))
 	q.complete(current)
 	require.Equal(t, queued, q.tryEnqueue(job{trip: trip}))
+}
+
+func TestPoolRechecksTripsUpdatedAfterScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		source := NewMockstaleTripSource(ctrl)
+		push := NewMockpushGateway(ctrl)
+		ticker, ticks := controlledTicker(ctrl)
+		pool := newTestPool(t, source, push, 1)
+		trips := testTrips(3)
+		inFlight, fresh, finished := trips[0], trips[1], trips[2]
+		release := make(chan struct{})
+		source.EXPECT().ListStale(gomock.Any(), time.Minute).DoAndReturn(
+			func(ctx context.Context, _ time.Duration) ([]model.StaleTrip, error) {
+				// The position arrives after the read and before the scanner enqueues.
+				pool.PositionSaved(ctx, fresh.TripID)
+				return trips, nil
+			},
+		)
+		source.EXPECT().IsStale(gomock.Any(), inFlight.TripID, time.Minute).Return(true, nil)
+		push.EXPECT().RequestPosition(gomock.Any(), inFlight).DoAndReturn(
+			func(ctx context.Context, _ model.StaleTrip) error {
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		)
+		source.EXPECT().IsStale(gomock.Any(), fresh.TripID, time.Minute).Return(false, nil)
+
+		pool.start(t.Context(), func(ctx context.Context) { pool.scanner.run(ctx, ticker) })
+		ticks <- time.Now()
+		synctest.Wait()
+		require.Len(t, pool.scanner.queue.jobs, 2)
+		// The trip becomes completed while its task is still waiting in the channel.
+		source.EXPECT().IsStale(gomock.Any(), finished.TripID, time.Minute).Return(false, nil)
+		close(release)
+		require.NoError(t, pool.Shutdown(t.Context()))
+	})
+}
+
+func TestPoolContinuesAfterTaskPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		source := NewMockstaleTripSource(ctrl)
+		push := NewMockpushGateway(ctrl)
+		ticker, ticks := controlledTicker(ctrl)
+		pool := newTestPool(t, source, push, 1)
+		trips := testTrips(2)
+		gomock.InOrder(
+			source.EXPECT().ListStale(gomock.Any(), time.Minute).Return(trips, nil),
+			source.EXPECT().IsStale(gomock.Any(), trips[0].TripID, time.Minute).Return(true, nil),
+			push.EXPECT().RequestPosition(gomock.Any(), trips[0]).DoAndReturn(
+				func(context.Context, model.StaleTrip) error { panic("Push Service client panic") },
+			),
+			source.EXPECT().IsStale(gomock.Any(), trips[1].TripID, time.Minute).Return(true, nil),
+			push.EXPECT().RequestPosition(gomock.Any(), trips[1]).Return(nil),
+		)
+
+		pool.start(t.Context(), func(ctx context.Context) { pool.scanner.run(ctx, ticker) })
+		ticks <- time.Now()
+		synctest.Wait()
+		require.NoError(t, pool.Shutdown(t.Context()))
+		require.Empty(t, pool.scanner.queue.pending)
+		require.Zero(t, pool.active.Load())
+	})
 }
 
 func newTestPool(t *testing.T, source staleTripSource, push pushGateway, workers int) *Pool {

@@ -46,26 +46,46 @@ func New(
 }
 
 func (u *UseCase) Execute(ctx context.Context, input Input) (model.Trip, error) {
+	created, _, err := u.execute(ctx, input, nil)
+	return created, err
+}
+
+// ExecuteCommand records the command and creates its trip in the same transaction.
+// Register returns false when another transaction has already processed the command.
+func (u *UseCase) ExecuteCommand(
+	ctx context.Context,
+	input Input,
+	register func(context.Context, uuid.UUID) (bool, error),
+) (duplicate bool, err error) {
+	_, duplicate, err = u.execute(ctx, input, register)
+	return duplicate, err
+}
+
+func (u *UseCase) execute(
+	ctx context.Context,
+	input Input,
+	register func(context.Context, uuid.UUID) (bool, error),
+) (model.Trip, bool, error) {
 	if input.UserID == uuid.Nil() {
-		return model.Trip{}, &trip.ValidationError{Field: "user_id", Reason: "must not be empty"}
+		return model.Trip{}, false, &trip.ValidationError{Field: "user_id", Reason: "must not be empty"}
 	}
 	if input.DriverID == uuid.Nil() {
-		return model.Trip{}, &trip.ValidationError{Field: "driver_id", Reason: "must not be empty"}
+		return model.Trip{}, false, &trip.ValidationError{Field: "driver_id", Reason: "must not be empty"}
 	}
 
 	startPoint, err := vobject.NewCoordinates(input.StartPoint.Latitude, input.StartPoint.Longitude)
 	if err != nil {
-		return model.Trip{}, &trip.ValidationError{Field: "start_point", Reason: err.Error(), Cause: err}
+		return model.Trip{}, false, &trip.ValidationError{Field: "start_point", Reason: err.Error(), Cause: err}
 	}
 
 	endPoint, err := vobject.NewCoordinates(input.EndPoint.Latitude, input.EndPoint.Longitude)
 	if err != nil {
-		return model.Trip{}, &trip.ValidationError{Field: "end_point", Reason: err.Error(), Cause: err}
+		return model.Trip{}, false, &trip.ValidationError{Field: "end_point", Reason: err.Error(), Cause: err}
 	}
 
 	price, err := vobject.NewMoney(input.Price)
 	if err != nil {
-		return model.Trip{}, &trip.ValidationError{Field: "price", Reason: err.Error(), Cause: err}
+		return model.Trip{}, false, &trip.ValidationError{Field: "price", Reason: err.Error(), Cause: err}
 	}
 
 	now := u.clock.Now().UTC()
@@ -81,7 +101,18 @@ func (u *UseCase) Execute(ctx context.Context, input Input) (model.Trip, error) 
 	}
 
 	var created model.Trip
+	var duplicate bool
 	err = u.tx.Do(ctx, func(txCtx context.Context) error {
+		if register != nil {
+			inserted, err := register(txCtx, newTrip.ID)
+			if err != nil {
+				return fmt.Errorf("register command: %w", err)
+			}
+			if !inserted {
+				duplicate = true
+				return nil
+			}
+		}
 		if err := u.trips.Create(txCtx, newTrip); err != nil {
 			return fmt.Errorf("insert trip: %w", err)
 		}
@@ -102,9 +133,11 @@ func (u *UseCase) Execute(ctx context.Context, input Input) (model.Trip, error) 
 		return nil
 	})
 	if err != nil {
-		return model.Trip{}, fmt.Errorf("create trip: %w", err)
+		return model.Trip{}, false, fmt.Errorf("create trip: %w", err)
 	}
 
-	u.events.Created(ctx, created)
-	return created, nil
+	if !duplicate {
+		u.events.Created(ctx, created)
+	}
+	return created, duplicate, nil
 }
