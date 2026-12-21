@@ -97,6 +97,20 @@ func (m *MockpushGateway) EXPECT() *MockpushGatewayMockRecorder {
 	return m.recorder
 }
 
+// CanRequestPosition mocks base method.
+func (m *MockpushGateway) CanRequestPosition(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CanRequestPosition", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CanRequestPosition indicates an expected call of CanRequestPosition.
+func (mr *MockpushGatewayMockRecorder) CanRequestPosition(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CanRequestPosition", reflect.TypeOf((*MockpushGateway)(nil).CanRequestPosition), ctx)
+}
+
 // RequestPosition mocks base method.
 func (m *MockpushGateway) RequestPosition(ctx context.Context, trip model.StaleTrip) error {
 	m.ctrl.T.Helper()

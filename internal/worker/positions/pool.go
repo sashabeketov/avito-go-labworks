@@ -130,9 +130,17 @@ func (p *Pool) process(ctx context.Context, task *job) {
 		return
 	}
 	defer p.scanner.queue.complete(task)
+	requestCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	if err := p.push.CanRequestPosition(requestCtx); err != nil {
+		recordTaskError(span, err)
+		p.scanner.logger.DebugContext(ctx, "position request suppressed", "trip_id", task.trip.TripID, "error", err)
+		return
+	}
 
 	// A trip may have received a position or finished since the scanner read it.
-	stale, err := p.scanner.source.IsStale(ctx, task.trip.TripID, p.scanner.cfg.StaleAfter)
+	stale, err := p.scanner.source.IsStale(requestCtx, task.trip.TripID, p.scanner.cfg.StaleAfter)
 	if err != nil {
 		recordTaskError(span, err)
 		p.scanner.logger.WarnContext(ctx, "position task recheck failed", "trip_id", task.trip.TripID, "error", err)
@@ -145,8 +153,6 @@ func (p *Pool) process(ctx context.Context, task *job) {
 
 	p.active.Add(1)
 	defer p.active.Add(-1)
-	requestCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
 
 	pushStarted = time.Now()
 	if err := p.push.RequestPosition(requestCtx, task.trip); err != nil {
