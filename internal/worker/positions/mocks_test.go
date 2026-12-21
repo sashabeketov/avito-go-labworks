@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 	time "time"
+	uuid "uuid"
 
 	model "github.com/sashabeketov/avito-go-labworks/internal/model"
 	gomock "go.uber.org/mock/gomock"
@@ -40,6 +41,21 @@ func NewMockstaleTripSource(ctrl *gomock.Controller) *MockstaleTripSource {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockstaleTripSource) EXPECT() *MockstaleTripSourceMockRecorder {
 	return m.recorder
+}
+
+// IsStale mocks base method.
+func (m *MockstaleTripSource) IsStale(ctx context.Context, tripID uuid.UUID, staleAfter time.Duration) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsStale", ctx, tripID, staleAfter)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsStale indicates an expected call of IsStale.
+func (mr *MockstaleTripSourceMockRecorder) IsStale(ctx, tripID, staleAfter any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsStale", reflect.TypeOf((*MockstaleTripSource)(nil).IsStale), ctx, tripID, staleAfter)
 }
 
 // ListStale mocks base method.

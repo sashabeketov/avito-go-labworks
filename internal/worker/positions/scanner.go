@@ -99,14 +99,18 @@ func (s *Scanner) scan(ctx context.Context) {
 		return
 	}
 
+	droppedCount := 0
 	for _, trip := range trips {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		result := s.queue.tryEnqueue(job{trip: trip, scanSpan: span.SpanContext()})
 		s.checks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", string(result))))
 		if result == dropped {
-			s.logger.WarnContext(ctx, "position request queue is full", "trip_id", trip.TripID)
+			droppedCount++
 		}
+	}
+	if droppedCount > 0 {
+		s.logger.WarnContext(ctx, "position request queue is full", "dropped_count", droppedCount)
 	}
 }

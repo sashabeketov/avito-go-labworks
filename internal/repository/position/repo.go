@@ -73,7 +73,7 @@ func (r *Repository) Create(ctx context.Context, position model.TripPosition) (m
 	return created, nil
 }
 
-func (r *Repository) ListByTrip(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error) {
+func (r *Repository) ListByTrip(ctx context.Context, tripID uuid.UUID, filter model.PositionFilter) ([]model.TripPosition, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
 	db := executorFromContext(queryCtx, r.pool)
@@ -81,8 +81,11 @@ func (r *Repository) ListByTrip(ctx context.Context, tripID uuid.UUID) ([]model.
 		SELECT id, trip_id, latitude, longitude, recorded_at
 		FROM trip_positions
 		WHERE trip_id = $1
+		  AND ($2::timestamptz IS NULL OR recorded_at >= $2)
+		  AND ($3::timestamptz IS NULL OR recorded_at <= $3)
 		ORDER BY recorded_at, id
-	`, tripID)
+		LIMIT NULLIF($4::integer, 0)
+	`, tripID, filter.From, filter.To, filter.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list trip positions: %w", err)
 	}

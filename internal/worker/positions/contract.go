@@ -4,12 +4,14 @@ package positions
 import (
 	"context"
 	"time"
+	"uuid"
 
 	"github.com/sashabeketov/avito-go-labworks/internal/model"
 )
 
 type staleTripSource interface {
 	ListStale(ctx context.Context, staleAfter time.Duration) ([]model.StaleTrip, error)
+	IsStale(ctx context.Context, tripID uuid.UUID, staleAfter time.Duration) (bool, error)
 }
 
 type pushGateway interface {

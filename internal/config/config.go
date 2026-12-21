@@ -13,6 +13,8 @@ type Config struct {
 	App       AppConfig
 	Telemetry TelemetryConfig
 	Positions PositionsConfig
+	GRPC      GRPCConfig
+	Broker    BrokerConfig
 }
 
 func LoadConfig() (Config, error) {
@@ -46,6 +48,15 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("load position polling settings: %w", err)
 	}
 
+	grpc, err := loadGRPC(validate)
+	if err != nil {
+		return Config{}, fmt.Errorf("load gRPC settings: %w", err)
+	}
+	broker, err := loadBroker(validate)
+	if err != nil {
+		return Config{}, fmt.Errorf("load broker settings: %w", err)
+	}
+
 	return Config{
 		HTTP:      http,
 		Database:  database,
@@ -53,5 +64,7 @@ func LoadConfig() (Config, error) {
 		App:       app,
 		Telemetry: telemetry,
 		Positions: positions,
+		GRPC:      grpc,
+		Broker:    broker,
 	}, nil
 }

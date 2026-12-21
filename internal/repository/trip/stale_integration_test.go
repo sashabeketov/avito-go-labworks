@@ -70,4 +70,13 @@ func TestListStaleTrips(t *testing.T) {
 		}
 	}
 	require.Equal(t, []model.StaleTrip{ids[1], ids[0]}, ownTrips)
+
+	for i, trip := range ids {
+		stale, err := repo.IsStale(ctx, trip.TripID, staleAfter)
+		require.NoError(t, err)
+		require.Equal(t, i < 2, stale, "fixture %d", i)
+	}
+	stale, err := repo.IsStale(ctx, uuid.New(), staleAfter)
+	require.NoError(t, err)
+	require.False(t, stale)
 }

@@ -8,9 +8,22 @@ import (
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	grpchealth "google.golang.org/grpc/health"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/sashabeketov/avito-go-labworks/internal/config"
+	"github.com/sashabeketov/avito-go-labworks/internal/consumer/tripcommands"
 	"github.com/sashabeketov/avito-go-labworks/internal/gateway/push"
+	tripv1 "github.com/sashabeketov/avito-go-labworks/internal/generated/trip/v1"
+	grpctransport "github.com/sashabeketov/avito-go-labworks/internal/grpc/transport"
+	grpctrip "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip"
+	addpositiongrpc "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip/addposition"
+	creategrpc "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip/create"
+	finishgrpc "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip/finish"
+	getgrpc "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip/get"
+	listpositionsgrpc "github.com/sashabeketov/avito-go-labworks/internal/grpc/trip/listpositions"
 	apphttp "github.com/sashabeketov/avito-go-labworks/internal/http"
 	"github.com/sashabeketov/avito-go-labworks/internal/http/health"
 	positioncreatehttp "github.com/sashabeketov/avito-go-labworks/internal/http/position/create"
@@ -20,10 +33,12 @@ import (
 	gethttp "github.com/sashabeketov/avito-go-labworks/internal/http/trip/get"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/clock"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/identity"
+	"github.com/sashabeketov/avito-go-labworks/internal/infra/kafka"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/postgres"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/postgres/transaction"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/telemetry"
 	"github.com/sashabeketov/avito-go-labworks/internal/readiness"
+	commandrepo "github.com/sashabeketov/avito-go-labworks/internal/repository/command"
 	positionrepo "github.com/sashabeketov/avito-go-labworks/internal/repository/position"
 	triprepo "github.com/sashabeketov/avito-go-labworks/internal/repository/trip"
 	positioncreateuc "github.com/sashabeketov/avito-go-labworks/internal/usecase/position/create"
@@ -35,12 +50,19 @@ import (
 )
 
 type App struct {
-	Handler   http.Handler
-	Logger    *slog.Logger
-	pool      *pgxpool.Pool
-	telemetry *telemetry.Telemetry
-	positions *positions.Pool
-	push      *push.Client
+	Handler          http.Handler
+	Logger           *slog.Logger
+	GRPC             *grpc.Server
+	grpcHealth       *grpchealth.Server
+	pool             *pgxpool.Pool
+	telemetry        *telemetry.Telemetry
+	positions        *positions.Pool
+	push             *push.Client
+	publisher        *kafka.Publisher
+	consumer         *kafka.Consumer
+	stopPolling      context.CancelFunc
+	stopConsumerWork context.CancelFunc
+	kafkaDone        chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (*App, error) {
@@ -80,7 +102,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	clock := clock.System{}
 	ids := identity.Generator{}
 
-	pushClient, err := push.New(cfg.Positions.PushHTTPURL, cfg.Positions.PushTimeout, sdk.TracerProvider, sdk.Propagator)
+	pushClient, err := push.New(cfg.Positions.PushGRPCAddr, cfg.Positions.PushTimeout, sdk)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Push Service client: %w", err)
 	}
@@ -97,9 +119,19 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("initialize position pool: %w", err)
 	}
 
+	publisher, err := kafka.NewPublisher(cfg.Broker, sdk)
+	if err != nil {
+		return nil, err
+	}
+	app.publisher = publisher
+	tripEvents, err := kafka.NewTripEvents(publisher, events, cfg.Broker.EventsTopic, logger, sdk.Meter("trip-service/kafka"))
+	if err != nil {
+		return nil, err
+	}
+
 	createTrip := createuc.New(tripRepository, historyRepository, txManager, clock, ids, events)
 	getTrip := getuc.New(tripRepository)
-	finishTrip := finishuc.New(tripRepository, historyRepository, txManager, clock, events)
+	finishTrip := finishuc.New(tripRepository, historyRepository, txManager, clock, tripEvents)
 	createPosition := positioncreateuc.New(positionRepository, txManager, clock, positionPool)
 	listPositions := positionlistuc.New(tripRepository, positionRepository)
 	ready := readiness.CreateReadinessCheckers(postgres.NewPostgresChecker(pool, cfg.Database.PingTimeout))
@@ -117,14 +149,72 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("initialize HTTP router: %w", err)
 	}
 	app.Handler = handler
+	grpcOptions, err := grpctransport.ServerOptions(logger, sdk)
+	if err != nil {
+		return nil, err
+	}
+	app.GRPC = grpc.NewServer(grpcOptions...)
+	tripv1.RegisterTripServiceServer(app.GRPC, grpctrip.New(
+		creategrpc.New(createTrip), getgrpc.New(getTrip), finishgrpc.New(finishTrip),
+		addpositiongrpc.New(createPosition), listpositionsgrpc.New(listPositions),
+	))
+	app.grpcHealth = grpchealth.NewServer()
+	app.grpcHealth.SetServingStatus(tripv1.TripService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthv1.RegisterHealthServer(app.GRPC, app.grpcHealth)
+	reflection.Register(app.GRPC)
+
+	commandHandler := tripcommands.New(createTrip, commandrepo.New(cfg.Database.QueryTimeout))
+	consumer, err := kafka.NewConsumer(cfg.Broker, commandHandler, publisher, logger, sdk)
+	if err != nil {
+		return nil, err
+	}
+	app.consumer = consumer
+	lag, err := kafka.NewLagMonitor(publisher, cfg.Broker, sdk.Meter("trip-service/kafka"), logger)
+	if err != nil {
+		return nil, err
+	}
+
 	app.positions = positionPool
 	positionPool.Start(ctx)
+	app.startKafka(ctx, lag)
 	started = true
 	return app, nil
 }
 
+func (a *App) startKafka(ctx context.Context, lag *kafka.LagMonitor) {
+	ctx = context.WithoutCancel(ctx)
+	pollCtx, stopPolling := context.WithCancel(ctx)
+	workCtx, stopWork := context.WithCancel(ctx)
+	a.stopPolling, a.stopConsumerWork = stopPolling, stopWork
+	a.kafkaDone = make(chan struct{})
+	go func() {
+		defer close(a.kafkaDone)
+		lagDone := make(chan struct{})
+		go func() {
+			defer close(lagDone)
+			lag.Run(pollCtx)
+		}()
+		a.consumer.Run(pollCtx, workCtx)
+		<-lagDone
+	}()
+}
+
+func (a *App) StopServingGRPC() {
+	a.grpcHealth.Shutdown()
+}
+
 func (a *App) Close(ctx context.Context) error {
-	err := a.positions.Shutdown(ctx)
+	a.stopPolling()
+	defer a.stopConsumerWork()
+	stopForcedCancellation := context.AfterFunc(ctx, a.stopConsumerWork)
+	defer stopForcedCancellation()
+
+	positionErr := make(chan error, 1)
+	go func() {
+		positionErr <- a.positions.Shutdown(ctx)
+	}()
+	<-a.kafkaDone
+	err := <-positionErr
 	if err != nil {
 		err = fmt.Errorf("shutdown position pool: %w", err)
 	}
@@ -132,15 +222,21 @@ func (a *App) Close(ctx context.Context) error {
 }
 
 func (a *App) closeResources(ctx context.Context) error {
-	if a.push != nil {
-		a.push.Close()
+	var err error
+	if a.consumer != nil {
+		err = errors.Join(err, a.consumer.Close(ctx))
 	}
-	err := a.telemetry.Shutdown(ctx)
+	if a.publisher != nil {
+		a.publisher.Close()
+	}
+	if a.push != nil {
+		err = errors.Join(err, a.push.Close())
+	}
+	if telemetryErr := a.telemetry.Shutdown(ctx); telemetryErr != nil {
+		err = errors.Join(err, fmt.Errorf("shutdown telemetry: %w", telemetryErr))
+	}
 	if a.pool != nil {
 		a.pool.Close()
 	}
-	if err != nil {
-		return fmt.Errorf("shutdown telemetry: %w", err)
-	}
-	return nil
+	return err
 }

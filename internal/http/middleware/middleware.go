@@ -1,8 +1,8 @@
 package middleware
 
 import (
-	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -23,14 +23,69 @@ import (
 func Recover(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			response := responseStatus{}
+			writer := response.wrap(w)
 			defer func() {
 				if value := recover(); value != nil {
+					recoverResponse(writer, r, &response, value)
 					logger.ErrorContext(r.Context(), "panic recovered", "panic", fmt.Sprint(value), "stack", string(debug.Stack()))
-					domainerror.Write(w, r, errors.New("panic recovered"), logger)
 				}
 			}()
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(writer, r)
 		})
+	}
+}
+
+// responseStatus remembers the first final status, including an implicit 200.
+type responseStatus struct{ code int }
+
+func (s *responseStatus) record(code int) {
+	if s.code == 0 && (code >= 200 || code == http.StatusSwitchingProtocols) {
+		s.code = code
+	}
+}
+
+func (s *responseStatus) wrap(w http.ResponseWriter) http.ResponseWriter {
+	return httpsnoop.Wrap(w, httpsnoop.Hooks{
+		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
+			return func(code int) {
+				next(code)
+				s.record(code)
+			}
+		},
+		Write: func(next httpsnoop.WriteFunc) httpsnoop.WriteFunc {
+			return func(data []byte) (int, error) {
+				s.record(http.StatusOK)
+				return next(data)
+			}
+		},
+		ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
+			return func(r io.Reader) (int64, error) {
+				n, err := next(r)
+				if n > 0 {
+					s.record(http.StatusOK)
+				}
+				return n, err
+			}
+		},
+		Flush: func(next httpsnoop.FlushFunc) httpsnoop.FlushFunc {
+			return func() {
+				s.record(http.StatusOK)
+				next()
+			}
+		},
+	})
+}
+
+func recoverResponse(w http.ResponseWriter, r *http.Request, response *responseStatus, value any) {
+	span := trace.SpanFromContext(r.Context())
+	span.RecordError(fmt.Errorf("panic: %v", value))
+	span.SetStatus(codes.Error, "panic")
+	span.SetAttributes(attribute.String("error.type", "panic"))
+	if response.code == 0 {
+		// The handler may have prepared headers before panicking.
+		w.Header().Del("Content-Length")
+		domainerror.WriteInternalError(w, r)
 	}
 }
 
@@ -48,12 +103,6 @@ func Tracing(
 					span.SetName(r.Method + " " + route)
 					span.SetAttributes(attribute.String("http.route", route))
 				}
-				if value := recover(); value != nil {
-					span.RecordError(fmt.Errorf("panic: %v", value))
-					span.SetStatus(codes.Error, "panic")
-					span.SetAttributes(attribute.String("error.type", "panic"))
-					panic(value)
-				}
 			}()
 			next.ServeHTTP(w, r)
 		})
@@ -69,19 +118,19 @@ func Logging(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			started := time.Now()
-			status := http.StatusOK
-			writer := httpsnoop.Wrap(w, httpsnoop.Hooks{
-				WriteHeader: func(writeHeader httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
-					return func(code int) {
-						status = code
-						writeHeader(code)
-					}
-				},
-			})
+			response := responseStatus{}
+			writer := response.wrap(w)
 			defer func() {
+				// Handle the request panic before otelhttp finalizes its span and metrics.
 				value := recover()
+				var panicAttrs []any
 				if value != nil {
-					status = http.StatusInternalServerError
+					panicAttrs = []any{"panic", fmt.Sprint(value), "stack", string(debug.Stack())}
+					recoverResponse(writer, r, &response, value)
+				}
+				status := response.code
+				if status == 0 {
+					status = http.StatusOK
 				}
 				attrs := []any{
 					"method", r.Method,
@@ -89,13 +138,10 @@ func Logging(logger *slog.Logger) func(http.Handler) http.Handler {
 					"status", status,
 					"duration_ms", time.Since(started).Milliseconds(),
 				}
-				if status >= http.StatusInternalServerError {
-					logger.ErrorContext(r.Context(), "request handled", attrs...)
+				if value != nil || status >= http.StatusInternalServerError {
+					logger.ErrorContext(r.Context(), "request handled", append(attrs, panicAttrs...)...)
 				} else {
 					logger.InfoContext(r.Context(), "request handled", attrs...)
-				}
-				if value != nil {
-					panic(value)
 				}
 			}()
 			next.ServeHTTP(writer, r)

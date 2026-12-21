@@ -49,7 +49,16 @@ func Write(w http.ResponseWriter, r *http.Request, err error, logger *slog.Logge
 	if status == http.StatusInternalServerError {
 		logger.ErrorContext(r.Context(), "trip request failed", "error", err)
 	}
+	writeProblem(w, r, status, body)
+}
 
+// WriteInternalError renders a safe response when middleware already recorded the failure.
+func WriteInternalError(w http.ResponseWriter, r *http.Request) {
+	status, body := Problem(nil)
+	writeProblem(w, r, status, body)
+}
+
+func writeProblem(w http.ResponseWriter, r *http.Request, status int, body api.Problem) {
 	instance := r.URL.Path
 	body.Instance = &instance
 	w.Header().Set("Content-Type", "application/problem+json")

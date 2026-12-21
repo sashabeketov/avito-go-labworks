@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,28 +108,56 @@ func (p *Pool) process(ctx context.Context, task *job) {
 		trace.WithNewRoot(), trace.WithLinks(trace.Link{SpanContext: task.scanSpan}))
 	defer span.End()
 
+	result := "error"
+	var pushStarted time.Time
+	defer func() {
+		if value := recover(); value != nil {
+			result = "error"
+			recordTaskError(span, fmt.Errorf("panic: %v", value))
+			span.SetAttributes(attribute.String("error.type", "panic"))
+			p.scanner.logger.ErrorContext(ctx, "position task panicked", "trip_id", task.trip.TripID,
+				"panic", fmt.Sprint(value), "stack", string(debug.Stack()))
+		}
+		labels := metric.WithAttributes(attribute.String("result", result))
+		p.metrics.requests.Add(ctx, 1, labels)
+		if !pushStarted.IsZero() {
+			p.metrics.duration.Record(ctx, time.Since(pushStarted).Seconds(), labels)
+		}
+	}()
+
 	if !p.scanner.queue.claim(task) {
-		p.metrics.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "cancelled")))
+		result = "cancelled"
 		return
 	}
 	defer p.scanner.queue.complete(task)
+
+	// A trip may have received a position or finished since the scanner read it.
+	stale, err := p.scanner.source.IsStale(ctx, task.trip.TripID, p.scanner.cfg.StaleAfter)
+	if err != nil {
+		recordTaskError(span, err)
+		p.scanner.logger.WarnContext(ctx, "position task recheck failed", "trip_id", task.trip.TripID, "error", err)
+		return
+	}
+	if !stale {
+		result = "cancelled"
+		return
+	}
 
 	p.active.Add(1)
 	defer p.active.Add(-1)
 	requestCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
-	start := time.Now()
-	err := p.push.RequestPosition(requestCtx, task.trip)
-	elapsed := time.Since(start).Seconds()
-	result := "success"
-	if err != nil {
-		result = "error"
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "request position")
+	pushStarted = time.Now()
+	if err := p.push.RequestPosition(requestCtx, task.trip); err != nil {
+		recordTaskError(span, err)
 		p.scanner.logger.WarnContext(ctx, "position request failed", "trip_id", task.trip.TripID, "error", err)
+		return
 	}
-	labels := metric.WithAttributes(attribute.String("result", result))
-	p.metrics.requests.Add(ctx, 1, labels)
-	p.metrics.duration.Record(ctx, elapsed, labels)
+	result = "success"
+}
+
+func recordTaskError(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "request position")
 }
