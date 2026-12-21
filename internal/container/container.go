@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,11 +32,13 @@ import (
 	createhttp "github.com/sashabeketov/avito-go-labworks/internal/http/trip/create"
 	finishhttp "github.com/sashabeketov/avito-go-labworks/internal/http/trip/finish"
 	gethttp "github.com/sashabeketov/avito-go-labworks/internal/http/trip/get"
+	"github.com/sashabeketov/avito-go-labworks/internal/infra/cache"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/clock"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/identity"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/kafka"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/postgres"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/postgres/transaction"
+	"github.com/sashabeketov/avito-go-labworks/internal/infra/resilience"
 	"github.com/sashabeketov/avito-go-labworks/internal/infra/telemetry"
 	"github.com/sashabeketov/avito-go-labworks/internal/readiness"
 	commandrepo "github.com/sashabeketov/avito-go-labworks/internal/repository/command"
@@ -63,6 +66,8 @@ type App struct {
 	stopPolling      context.CancelFunc
 	stopConsumerWork context.CancelFunc
 	kafkaDone        chan struct{}
+	stopCache        context.CancelFunc
+	cacheDone        chan struct{}
 }
 
 func New(ctx context.Context, cfg config.Config) (*App, error) {
@@ -102,7 +107,28 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	clock := clock.System{}
 	ids := identity.Generator{}
 
-	pushClient, err := push.New(cfg.Positions.PushGRPCAddr, cfg.Positions.PushTimeout, sdk)
+	resilienceMeter := sdk.Meter("trip-service/resilience")
+	retry, err := resilience.NewRetry(resilience.RetryConfig{
+		MaxAttempts: cfg.Resilience.MaxAttempts, Initial: cfg.Resilience.Initial, Max: cfg.Resilience.Max,
+		Multiplier: cfg.Resilience.Multiplier, Jitter: cfg.Resilience.Jitter,
+	}, clock, rand.Float64, resilienceMeter)
+	if err != nil {
+		return nil, fmt.Errorf("initialize retry: %w", err)
+	}
+	limiter, err := resilience.NewLimiter(cfg.Resilience.RateLimitRPS, cfg.Resilience.RateLimitBurst, clock, resilienceMeter)
+	if err != nil {
+		return nil, fmt.Errorf("initialize push rate limiter: %w", err)
+	}
+	breaker, err := resilience.NewBreaker(resilience.BreakerConfig{
+		FailureThreshold: cfg.Resilience.FailureThreshold, OpenTimeout: cfg.Resilience.OpenTimeout,
+		SuccessThreshold: cfg.Resilience.SuccessThreshold,
+	}, clock, resilienceMeter)
+	if err != nil {
+		return nil, fmt.Errorf("initialize push circuit breaker: %w", err)
+	}
+	pushClient, err := push.New(cfg.Positions.PushGRPCAddr, cfg.Positions.PushTimeout, sdk, push.Protection{
+		Retry: retry, Limiter: limiter, Breaker: breaker, AttemptTimeout: cfg.Resilience.PushAttemptTimeout,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize Push Service client: %w", err)
 	}
@@ -119,7 +145,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("initialize position pool: %w", err)
 	}
 
-	publisher, err := kafka.NewPublisher(cfg.Broker, sdk)
+	publisher, err := kafka.NewPublisher(cfg.Broker, sdk, retry, cfg.Resilience.BrokerAttemptTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -129,10 +155,16 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
-	createTrip := createuc.New(tripRepository, historyRepository, txManager, clock, ids, events)
-	getTrip := getuc.New(tripRepository)
-	finishTrip := finishuc.New(tripRepository, historyRepository, txManager, clock, tripEvents)
-	createPosition := positioncreateuc.New(positionRepository, txManager, clock, positionPool)
+	tripCache, err := cache.New(cfg.Cache, tripRepository, clock, sdk.Meter("trip-service/cache"))
+	if err != nil {
+		return nil, fmt.Errorf("initialize trip cache: %w", err)
+	}
+	cachedEvents := &cacheEvents{cache: tripCache, metrics: events, completed: tripEvents, positions: positionPool}
+
+	createTrip := createuc.New(tripRepository, historyRepository, txManager, clock, ids, cachedEvents)
+	getTrip := getuc.New(tripCache)
+	finishTrip := finishuc.New(tripRepository, historyRepository, txManager, clock, cachedEvents)
+	createPosition := positioncreateuc.New(positionRepository, txManager, clock, cachedEvents)
 	listPositions := positionlistuc.New(tripRepository, positionRepository)
 	ready := readiness.CreateReadinessCheckers(postgres.NewPostgresChecker(pool, cfg.Database.PingTimeout))
 
@@ -177,6 +209,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	app.positions = positionPool
 	positionPool.Start(ctx)
 	app.startKafka(ctx, lag)
+	app.startCache(ctx, tripCache)
 	started = true
 	return app, nil
 }
@@ -199,12 +232,22 @@ func (a *App) startKafka(ctx context.Context, lag *kafka.LagMonitor) {
 	}()
 }
 
+func (a *App) startCache(ctx context.Context, trips *cache.Cache) {
+	ctx, a.stopCache = context.WithCancel(context.WithoutCancel(ctx))
+	a.cacheDone = make(chan struct{})
+	go func() {
+		defer close(a.cacheDone)
+		trips.Run(ctx)
+	}()
+}
+
 func (a *App) StopServingGRPC() {
 	a.grpcHealth.Shutdown()
 }
 
 func (a *App) Close(ctx context.Context) error {
 	a.stopPolling()
+	a.stopCache()
 	defer a.stopConsumerWork()
 	stopForcedCancellation := context.AfterFunc(ctx, a.stopConsumerWork)
 	defer stopForcedCancellation()
@@ -214,6 +257,7 @@ func (a *App) Close(ctx context.Context) error {
 		positionErr <- a.positions.Shutdown(ctx)
 	}()
 	<-a.kafkaDone
+	<-a.cacheDone
 	err := <-positionErr
 	if err != nil {
 		err = fmt.Errorf("shutdown position pool: %w", err)

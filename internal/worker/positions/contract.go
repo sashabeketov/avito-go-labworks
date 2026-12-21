@@ -15,6 +15,7 @@ type staleTripSource interface {
 }
 
 type pushGateway interface {
+	CanRequestPosition(ctx context.Context) error
 	RequestPosition(ctx context.Context, trip model.StaleTrip) error
 }
 

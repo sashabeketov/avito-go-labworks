@@ -23,6 +23,7 @@ func TestPoolDrainsWithFixedWorkersAndSkipsCancelledJob(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		source := NewMockstaleTripSource(ctrl)
 		push := NewMockpushGateway(ctrl)
+		push.EXPECT().CanRequestPosition(gomock.Any()).Return(nil).Times(4)
 		ticker, ticks := controlledTicker(ctrl)
 		pool := newTestPool(t, source, push, 2)
 		trips := testTrips(5)
@@ -74,6 +75,7 @@ func TestPoolCancelsRunningRequestAtShutdownDeadline(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		source := NewMockstaleTripSource(ctrl)
 		push := NewMockpushGateway(ctrl)
+		push.EXPECT().CanRequestPosition(gomock.Any()).Return(nil).Times(1)
 		ticker, ticks := controlledTicker(ctrl)
 		pool := newTestPool(t, source, push, 1)
 		trips := testTrips(2)
@@ -118,6 +120,7 @@ func TestPoolRechecksTripsUpdatedAfterScan(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		source := NewMockstaleTripSource(ctrl)
 		push := NewMockpushGateway(ctrl)
+		push.EXPECT().CanRequestPosition(gomock.Any()).Return(nil).Times(3)
 		ticker, ticks := controlledTicker(ctrl)
 		pool := newTestPool(t, source, push, 1)
 		trips := testTrips(3)
@@ -159,6 +162,7 @@ func TestPoolContinuesAfterTaskPanic(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		source := NewMockstaleTripSource(ctrl)
 		push := NewMockpushGateway(ctrl)
+		push.EXPECT().CanRequestPosition(gomock.Any()).Return(nil).Times(2)
 		ticker, ticks := controlledTicker(ctrl)
 		pool := newTestPool(t, source, push, 1)
 		trips := testTrips(2)
@@ -171,6 +175,27 @@ func TestPoolContinuesAfterTaskPanic(t *testing.T) {
 			source.EXPECT().IsStale(gomock.Any(), trips[1].TripID, time.Minute).Return(true, nil),
 			push.EXPECT().RequestPosition(gomock.Any(), trips[1]).Return(nil),
 		)
+
+		pool.start(t.Context(), func(ctx context.Context) { pool.scanner.run(ctx, ticker) })
+		ticks <- time.Now()
+		synctest.Wait()
+		require.NoError(t, pool.Shutdown(t.Context()))
+		require.Empty(t, pool.scanner.queue.pending)
+		require.Zero(t, pool.active.Load())
+	})
+}
+
+func TestOpenCircuitSkipsDatabaseRecheckAndPush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		source := NewMockstaleTripSource(ctrl)
+		push := NewMockpushGateway(ctrl)
+		ticker, ticks := controlledTicker(ctrl)
+		pool := newTestPool(t, source, push, 1)
+		trips := testTrips(1)
+
+		source.EXPECT().ListStale(gomock.Any(), time.Minute).Return(trips, nil)
+		push.EXPECT().CanRequestPosition(gomock.Any()).Return(errors.New("circuit open"))
 
 		pool.start(t.Context(), func(ctx context.Context) { pool.scanner.run(ctx, ticker) })
 		ticks <- time.Now()

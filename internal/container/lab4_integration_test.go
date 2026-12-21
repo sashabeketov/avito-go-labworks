@@ -29,6 +29,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/sashabeketov/avito-go-labworks/internal/config"
 	api "github.com/sashabeketov/avito-go-labworks/internal/generated"
@@ -101,6 +102,12 @@ func TestLab4WithKafkaAndPostgres(t *testing.T) {
 			CheckInterval: time.Hour, StaleAfter: time.Hour, Workers: 1, QueueSize: 1,
 		},
 		Broker: cfg,
+		Resilience: config.ResilienceConfig{
+			MaxAttempts: 3, Initial: 100 * time.Millisecond, Max: 2 * time.Second, Multiplier: 2, Jitter: 0.2,
+			PushAttemptTimeout: 200 * time.Millisecond, BrokerAttemptTimeout: time.Second,
+			RateLimitRPS: 20, RateLimitBurst: 40, FailureThreshold: 5, OpenTimeout: 10 * time.Second, SuccessThreshold: 2,
+		},
+		Cache: config.CacheConfig{TTL: time.Minute, MaxEntries: 100, Shards: 4, CleanupInterval: time.Second},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -218,8 +225,26 @@ func TestLab4WithKafkaAndPostgres(t *testing.T) {
 		})
 	}, time.Second, 10*time.Millisecond, "gRPC server span must continue the caller trace")
 
+	// The HTTP and gRPC reads above have populated the cache. Adding a position
+	// through either transport must invalidate it before the next read.
+	recordedAt := time.Now().UTC().Truncate(time.Microsecond)
+	position, err := tripv1.NewTripServiceClient(conn).AddPosition(ctx, &tripv1.AddPositionRequest{
+		TripId:      tripID.String(),
+		Coordinates: &tripv1.Coordinates{Latitude: 59.9, Longitude: 30.3},
+		RecordedAt:  timestamppb.New(recordedAt),
+	})
+	require.NoError(t, err)
+	require.NotZero(t, position.GetId())
+	refreshed := getHTTPTrip(t, ctx, httpServer, http.MethodGet, "/api/v1/trips/"+tripID.String())
+	require.NotNil(t, refreshed.LastPositionAt)
+	require.True(t, refreshed.LastPositionAt.Equal(recordedAt))
+
 	finished := getHTTPTrip(t, ctx, httpServer, http.MethodPost, "/api/v1/trips/"+tripID.String()+"/finish")
 	require.Equal(t, api.Completed, finished.Status)
+	afterFinish, err := tripv1.NewTripServiceClient(conn).GetTrip(ctx, &tripv1.GetTripRequest{TripId: tripID.String()})
+	require.NoError(t, err)
+	require.Equal(t, tripv1.TripStatus_TRIP_STATUS_COMPLETED, afterFinish.GetStatus())
+	require.NotNil(t, afterFinish.GetFinishedAt())
 	events := readRecords(t, ctx, cfg.Brokers, cfg.EventsTopic, 1)
 	require.Equal(t, tripID.String(), string(events[0].Key))
 	require.Equal(t, "trip.completed", headerValue(events[0], "event_type"))

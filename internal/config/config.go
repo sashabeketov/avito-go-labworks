@@ -7,14 +7,16 @@ import (
 )
 
 type Config struct {
-	HTTP      HTTPConfig
-	Database  DBConfig
-	Log       LogConfig
-	App       AppConfig
-	Telemetry TelemetryConfig
-	Positions PositionsConfig
-	GRPC      GRPCConfig
-	Broker    BrokerConfig
+	HTTP       HTTPConfig
+	Database   DBConfig
+	Log        LogConfig
+	App        AppConfig
+	Telemetry  TelemetryConfig
+	Positions  PositionsConfig
+	GRPC       GRPCConfig
+	Broker     BrokerConfig
+	Resilience ResilienceConfig
+	Cache      CacheConfig
 }
 
 func LoadConfig() (Config, error) {
@@ -57,14 +59,25 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("load broker settings: %w", err)
 	}
 
+	resilience, err := loadResilience(validate)
+	if err != nil {
+		return Config{}, fmt.Errorf("load resilience settings: %w", err)
+	}
+	cache, err := loadCache(validate)
+	if err != nil {
+		return Config{}, fmt.Errorf("load cache settings: %w", err)
+	}
+
 	return Config{
-		HTTP:      http,
-		Database:  database,
-		Log:       log,
-		App:       app,
-		Telemetry: telemetry,
-		Positions: positions,
-		GRPC:      grpc,
-		Broker:    broker,
+		HTTP:       http,
+		Database:   database,
+		Log:        log,
+		App:        app,
+		Telemetry:  telemetry,
+		Positions:  positions,
+		GRPC:       grpc,
+		Broker:     broker,
+		Resilience: resilience,
+		Cache:      cache,
 	}, nil
 }
